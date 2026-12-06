@@ -17,7 +17,7 @@ SCOPES = [
     "https://www.googleapis.com/auth/drive"
 ]
 
-# Paste your deployed Apps Script Web App URL here
+# Paste your deployed TDS Apps Script Web App URL here
 WEB_APP_URL = "https://script.google.com/macros/s/AKfycbzLt-UvqQ6h3ObO_OkXzob92lWfZ4VnkjN5zhcbl6zxGKCgzy_8i8HI23gCGz_IXadZjA/exec"
 
 SPREADSHEET_ID = "1PCJ3BWAj6Wz1N-55XpuWltvfvYd7KD1q194D3N7MzIg"
@@ -291,14 +291,14 @@ def fetch_cheque_bytes_from_drive_link(drive_link):
     try:
         dl_url = f"https://drive.google.com/uc?export=download&id={file_id}"
         resp = requests.get(dl_url, timeout=20)
-        if resp.status_code == 200 and resp.headers.get("Content-Type", "").startswith("image/"):
+        if resp.status_code == 200 and len(resp.content) > 500 and not resp.content.lstrip().startswith(b"<!DOCTYPE"):
             return resp.content
     except Exception:
         pass
     return None
 
 # ======================================================
-# Load Sheet Data
+# Load Sheet Data (Handles Comma-Formatted Numbers)
 # ======================================================
 def load_data():
     raw_rows = sheet.get_all_values()
@@ -321,9 +321,16 @@ def load_data():
         errors="coerce"
     )
 
-    df["Bill Amount"] = pd.to_numeric(df["Bill Amount"], errors="coerce").fillna(0)
-    df["TDS"] = pd.to_numeric(df["TDS"], errors="coerce").fillna(0)
-    df["Net Amount"] = pd.to_numeric(df["Net Amount"], errors="coerce").fillna(0)
+    # Strip commas and currency symbols before converting to numeric
+    for num_col in ["Bill Amount", "TDS", "Net Amount"]:
+        clean_series = (
+            df[num_col]
+            .astype(str)
+            .str.replace(",", "", regex=False)
+            .str.replace("₹", "", regex=False)
+            .str.strip()
+        )
+        df[num_col] = pd.to_numeric(clean_series, errors="coerce").fillna(0)
 
     text_cols = [
         "Financial Year", "Month", "Payee", "Category",
@@ -560,7 +567,7 @@ if not pending_inv_rows.empty:
                 for idx, r in pending_inv_rows.iterrows():
                     sheet_row_num = idx + 2
                     p_upper = str(r["Payee"]).strip().upper()
-                    if not p_upper:
+                    if not p_upper or pd.isna(r["Payment Date"]):
                         continue
 
                     seq = get_next_sequence_for_payee(df, p_upper)
@@ -640,7 +647,6 @@ else:
                     st.session_state.selected_signed_invoice_no = inv_no_val
                     st.rerun()
 
-            # Show Upload Prompt Directly Inside the Clicked Entry
             if is_active:
                 st.markdown("---")
                 st.markdown(f"**Upload Signed Invoice Copy for `{inv_no_val}` ({payee_val}):**")
