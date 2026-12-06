@@ -6,3 +6,5 @@ google-auth
 openpyxl
 num2words
 weasyprint
+Pillow
+PyMuPDF
