@@ -1,12 +1,10 @@
 import base64
-from datetime import date, datetime
+from datetime import date
 from io import BytesIO
-import fitz  # PyMuPDF (for rendering PDF cheque scans inside the generated invoice)
 import gspread
 from google.oauth2.service_account import Credentials
 from num2words import num2words
 import pandas as pd
-from PIL import Image
 import requests
 import streamlit as st
 from weasyprint import HTML
@@ -21,7 +19,6 @@ SCOPES = [
     "https://www.googleapis.com/auth/drive"
 ]
 
-# Paste the Web App URL from your standalone TDS Google Apps Script deployment
 WEB_APP_URL = "https://script.google.com/macros/s/AKfycbyOhnkbEa7JHQk49LAH1xg4PXMzeMVwPDfesMbOxeOvsDjcOjL7dEXYBGRymn-Sx6MKkQ/exec"
 SPREADSHEET_ID = "1PCJ3BWAj6Wz1N-55XpuWltvfvYd7KD1q194D3N7MzIg"
 WORKSHEET_NAME = "Tds_file"
@@ -39,8 +36,7 @@ COLUMNS = [
     "Remark",
     "Invoice No",
     "Cheque Image",
-    "Invoice PDF",
-    "Signed Paid Invoice"
+    "Invoice PDF"
 ]
 
 # ======================================================
@@ -52,21 +48,21 @@ PAYEE_DETAILS = {
         "pan": "ALUPS2276D",
         "bank_acc": "06210110134337",
         "ifsc_branch": "UCBA0000621 & Rishra",
-        "theme_color": "#B3E5FC"
+        "theme_color": "#B3E5FC"  # Light Blue
     },
     "TOTAN SARKAR": {
         "address_header": "Totan Sarkar<br>Dharmpur, Ballavpur, Gaighata,<br>North 24 Parganas, West Bengal 743245",
         "pan": "BPPPS1234E",
         "bank_acc": "06210110199999",
         "ifsc_branch": "UCBA0000621 & Rishra",
-        "theme_color": "#C8E6C9"
+        "theme_color": "#C8E6C9"  # Light Green
     },
     "DEBABRATA BISWAS": {
         "address_header": "Debabrata Biswas<br>Girraj Packaging, Moina Godi<br>Kolkata -700125",
         "pan": "CQWPB5678F",
         "bank_acc": "06210110188888",
         "ifsc_branch": "UCBA0000621 & Rishra",
-        "theme_color": "#D6A2AD"
+        "theme_color": "#D6A2AD"  # Light Maroon
     }
 }
 
@@ -92,7 +88,7 @@ def connect_sheet():
 sheet = connect_sheet()
 
 # ======================================================
-# Helper Functions
+# Helper Functions (Formatting, Sequence & PDF Generation)
 # ======================================================
 def get_financial_year(payment_date):
     year = payment_date.year
@@ -108,6 +104,7 @@ def format_fy(fy_string):
     return f"{parts[0][-2:]}-{parts[1][-2:]}" if len(parts) == 2 else fy_string
 
 def get_next_invoice_sequence(df_existing, payee_upper):
+    """Counts existing records for this payee in the Google Sheet to determine next sequence."""
     if df_existing.empty or "Payee" not in df_existing.columns:
         return "01"
     payee_rows = df_existing[df_existing["Payee"].astype(str).str.strip().str.upper() == payee_upper]
@@ -118,80 +115,42 @@ def convert_amount_to_words(amount):
     words = num2words(int(round(amount)), lang='en_IN').title().replace(',', '')
     return f"{words} Only"
 
-def compress_file_for_upload(file_bytes, mime_type, max_dim=1400, quality=80):
-    """Compresses image uploads to lightweight JPEG; leaves PDFs intact."""
-    if "pdf" in mime_type.lower():
-        return file_bytes, "application/pdf", ".pdf"
-    try:
-        img = Image.open(BytesIO(file_bytes))
-        if img.mode in ("RGBA", "P"):
-            img = img.convert("RGB")
-        img.thumbnail((max_dim, max_dim))
-        out = BytesIO()
-        img.save(out, format="JPEG", quality=quality, optimize=True)
-        return out.getvalue(), "image/jpeg", ".jpg"
-    except Exception:
-        return file_bytes, mime_type, ".png"
-
-def get_cheque_preview_base64(file_bytes, mime_type):
-    """Converts either an image or the first page of a PDF into a JPEG Base64 data URI for the invoice."""
-    try:
-        if "pdf" in mime_type.lower():
-            doc = fitz.open(stream=file_bytes, filetype="pdf")
-            if len(doc) > 0:
-                pix = doc[0].get_pixmap(dpi=150)
-                img = Image.open(BytesIO(pix.tobytes("png"))).convert("RGB")
-                img.thumbnail((1200, 1200))
-                out = BytesIO()
-                img.save(out, format="JPEG", quality=80)
-                b64 = base64.b64encode(out.getvalue()).decode("utf-8")
-                return f"data:image/jpeg;base64,{b64}"
-        else:
-            b64 = base64.b64encode(file_bytes).decode("utf-8")
-            return f"data:{mime_type};base64,{b64}"
-    except Exception:
-        pass
-    return ""
-
-def generate_tds_invoice_pdf_from_row(row_dict, cheque_bytes, cheque_mime):
-    """Generates the Landscape A4 PDF invoice from an existing sheet row + uploaded cheque file."""
-    payee_upper = str(row_dict["Payee"]).strip().upper()
-    inv_number = str(row_dict["Invoice No"]).strip()
+def generate_tds_invoice_pdf(entry_data, cheque_bytes, cheque_mime, seq_num):
+    """Builds the Landscape A4 split HTML invoice + cheque image and renders PDF bytes."""
+    payee_upper = entry_data["payee"].strip().upper()
+    initials = get_initials(payee_upper)
+    fy_short = format_fy(entry_data["financial_year"])
     
-    pay_dt = row_dict["Payment Date"]
-    if isinstance(pay_dt, str):
-        try:
-            pay_dt = datetime.strptime(pay_dt.strip(), "%d/%m/%Y")
-        except ValueError:
-            pay_dt = datetime.today()
-    elif pd.isna(pay_dt):
-        pay_dt = datetime.today()
-
-    inv_date_str = pay_dt.strftime('%d.%m.%Y')
-    year_str = pay_dt.strftime('%Y')
-    month_str = str(row_dict["Month"]).strip().capitalize()
-    seq_part = inv_number.split("/")[2] if len(inv_number.split("/")) >= 3 else "01"
-
-    cheque_data_uri = get_cheque_preview_base64(cheque_bytes, cheque_mime)
-    if cheque_data_uri:
-        cheque_html = f'<img src="{cheque_data_uri}" class="cheque-img" alt="Cheque Copy"/>'
+    pay_dt_obj = entry_data["payment_date_obj"]
+    inv_date_str = pay_dt_obj.strftime('%d.%m.%Y')
+    year_str = pay_dt_obj.strftime('%Y')
+    month_str = entry_data["month"].strip().capitalize()
+    
+    inv_number = f"{initials}/{fy_short}/{seq_num}/{month_str}{year_str}"
+    
+    # Convert uploaded cheque bytes to Base64 data URI
+    if cheque_bytes and "image" in cheque_mime.lower():
+        b64_img = base64.b64encode(cheque_bytes).decode("utf-8")
+        cheque_html = f'<img src="data:{cheque_mime};base64,{b64_img}" class="cheque-img" alt="Cheque Copy"/>'
+    elif cheque_bytes and "pdf" in cheque_mime.lower():
+        cheque_html = '<div class="no-cheque-box">Cheque Attached as Separate PDF File</div>'
     else:
-        cheque_html = '<div class="no-cheque-box">No Cheque Image Preview Available</div>'
-
-    amount = float(row_dict["Bill Amount"])
+        cheque_html = '<div class="no-cheque-box">No Cheque Image Attached</div>'
+    
+    amount = float(entry_data["bill_amount"])
     amount_str = f"{amount:,.2f}"
     amount_words = convert_amount_to_words(amount)
-    category = str(row_dict["Category"]).strip().capitalize()
+    category = str(entry_data["category"]).strip().capitalize()
     description = f"{category} fees"
-
-    tds = float(row_dict["TDS"])
+    
+    tds = float(entry_data["tds_amount"])
     tds_str = f"{tds:,.2f}"
-
-    net_amount = float(row_dict["Net Amount"])
+    
+    net_amount = float(entry_data["net_amount"])
     net_amount_str = f"{net_amount:,.2f}"
     net_amount_words = convert_amount_to_words(net_amount)
-
-    cheque_no_str = str(row_dict["Cheque No"]).strip()
+    
+    cheque_no_str = entry_data["cheque_no"]
     details = PAYEE_DETAILS.get(payee_upper, PAYEE_DETAILS["PILU MRIDHA"])
     theme_color = details.get("theme_color", "#B3E5FC")
 
@@ -206,41 +165,56 @@ def generate_tds_invoice_pdf_from_row(row_dict, cheque_bytes, cheque_mime):
                 margin: 8mm;
             }}
             body {{ font-family: 'Georgia', serif; margin: 0; padding: 0; color: #000; }}
+            
+            /* Two Column Horizontal Layout */
             .left-column {{ width: 49%; float: left; padding-right: 1%; border-right: 1px dashed #888; box-sizing: border-box; }}
             .right-column {{ width: 49%; float: right; padding-left: 1%; box-sizing: border-box; text-align: center; }}
+            
             .header-box {{ background-color: {theme_color}; color: black; padding: 10px 14px; display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; }}
             .header-box h1 {{ font-size: 26px; font-family: 'Times New Roman', Times, serif; margin: 0; }}
             .header-box .payee-address {{ text-align: right; font-size: 14px; line-height: 1.3; font-family: Arial, sans-serif; }}
+            
             table {{ width: 100%; border-collapse: collapse; margin-bottom: 6px; font-family: Arial, sans-serif; font-size: 10px; }}
             td, th {{ border: 1px solid #000; padding: 4px 5px; }}
+            
             .info-table td {{ width: 50%; vertical-align: top; padding: 0; }}
             .inner-left {{ padding: 5px; line-height: 1.3; }}
+            
             .inner-right table {{ width: 100%; height: 100%; margin: 0; border: none; }}
             .inner-right td {{ border-top: none; border-right: none; border-left: none; padding: 4px 8px; }}
             .inner-right tr:last-child td {{ border-bottom: none; }}
+            
             .label-bold {{ font-weight: bold; width: 40%; }}
+            
             .items-table th {{ border-top: 2px solid #000; border-bottom: 2px solid #000; text-align: center; }}
             .items-table td {{ text-align: center; border-left: none; border-right: none; padding: 8px 6px; }}
             .items-table .desc-col {{ text-align: left; }}
+            
             .totals-row {{ display: flex; justify-content: flex-end; font-weight: bold; font-size: 11px; font-family: Arial, sans-serif; padding: 6px 0; border-top: 2px solid #000; margin-bottom: 2px; }}
             .pre-tds-text {{ font-family: Arial, sans-serif; font-size: 10px; font-weight: bold; line-height: 1.3; margin-bottom: 4px; }}
             .footer-text {{ font-family: Arial, sans-serif; font-size: 10px; font-weight: bold; line-height: 1.3; margin-bottom: 8px; }}
+            
             .divider {{ border-top: 1px solid #000; margin: 4px 0 5px 0; }}
+            
             .bottom-banner {{ background-color: {theme_color}; color: black; padding: 6px 10px; margin-top: 10px; position: relative; height: 30px; }}
             .sig-box {{ background-color: white; width: 200px; height: 35px; position: absolute; right: 15px; bottom: 20px; border: 1px solid #000; }}
             .sig-text {{ position: absolute; right: 10px; bottom: 2px; font-family: Arial, sans-serif; font-size: 9px; }}
             .comp-gen {{ text-align: center; font-family: Arial, sans-serif; font-size: 9px; margin-top: 8px; }}
+            
+            /* Right Column Cheque Image Styling */
             .cheque-title {{ font-family: Arial, sans-serif; font-size: 14px; font-weight: bold; margin: 10px 0 15px 0; text-decoration: underline; }}
             .cheque-img {{ max-width: 95%; max-height: 460px; border: 1px solid #333; padding: 4px; background-color: #fff; box-shadow: 2px 2px 5px rgba(0,0,0,0.2); }}
             .no-cheque-box {{ margin-top: 100px; padding: 50px; border: 2px dashed #aaa; color: #777; font-family: Arial, sans-serif; font-size: 14px; }}
         </style>
     </head>
     <body>
+        <!-- LEFT HALF: INVOICE -->
         <div class="left-column">
             <div class="header-box">
                 <h1>Invoice</h1>
                 <div class="payee-address">{details['address_header']}</div>
             </div>
+
             <table class="info-table">
                 <tr>
                     <td>
@@ -258,11 +232,15 @@ def generate_tds_invoice_pdf_from_row(row_dict, cheque_bytes, cheque_mime):
                                 <td class="label-bold">Invoice Date:</td>
                                 <td style="font-weight: bold;">{inv_date_str}</td>
                             </tr>
-                            <tr><td colspan="2" style="height: 100%;"></td></tr>
+                            <tr>
+                                <td colspan="2" style="height: 100%;"></td>
+                            </tr>
                         </table>
                     </td>
                 </tr>
             </table>
+
+            <!-- Main Items Table -->
             <table class="items-table">
                 <tr>
                     <th style="width: 15%;">SL No.</th>
@@ -275,14 +253,20 @@ def generate_tds_invoice_pdf_from_row(row_dict, cheque_bytes, cheque_mime):
                     <td style="text-align: left; padding-left: 10px;">₹ &nbsp;&nbsp; {amount_str}</td>
                 </tr>
             </table>
+
+            <!-- Invoice Amount Layout -->
             <div class="totals-row" style="border-top: none;">
                 Invoice Amount &nbsp;&nbsp;&nbsp;&nbsp; ₹ <span style="margin-left: 15px;">{amount_str}</span>
             </div>
+
+            <!-- Text close to TDS table -->
             <div class="pre-tds-text">
                 Amount In Words: {amount_words}<br>
                 <div class="divider"></div>
                 <span style="font-weight: normal;">After 1% one percent TDS deduction</span>
             </div>
+
+            <!-- TDS and Net Amount Table -->
             <table class="items-table">
                 <tr>
                     <th style="width: 25%;">Cheque No</th>
@@ -297,9 +281,12 @@ def generate_tds_invoice_pdf_from_row(row_dict, cheque_bytes, cheque_mime):
                     <td>₹ {net_amount_str}</td>
                 </tr>
             </table>
+
+            <!-- Net Amount Total -->
             <div class="totals-row">
                 Amount after TDS deduction &nbsp;&nbsp;&nbsp;&nbsp; ₹ <span style="margin-left: 15px;">{net_amount_str}</span>
             </div>
+
             <div class="footer-text">
                 Amount In Words: {net_amount_words}<br>
                 <div class="divider"></div>
@@ -308,12 +295,15 @@ def generate_tds_invoice_pdf_from_row(row_dict, cheque_bytes, cheque_mime):
                 Account No. {details['bank_acc']}<br>
                 IFSC Code & Branch: {details['ifsc_branch']}
             </div>
+
             <div class="bottom-banner">
                 <div class="sig-box"></div>
                 <div class="sig-text">Authorised Signatory</div>
             </div>
             <div class="comp-gen">This is a Computer Generated Invoice</div>
         </div>
+
+        <!-- RIGHT HALF: CHEQUE IMAGE -->
         <div class="right-column">
             <div class="cheque-title">Attached Cheque Copy</div>
             {cheque_html}
@@ -323,76 +313,33 @@ def generate_tds_invoice_pdf_from_row(row_dict, cheque_bytes, cheque_mime):
     """
 
     pdf_bytes = HTML(string=html_content).write_pdf()
-    pdf_filename = f"{payee_upper}_{month_str}_{year_str}_{seq_part}.pdf"
-    return pdf_filename, pdf_bytes
+    pdf_filename = f"{payee_upper}_{month_str}_{year_str}_{seq_num}.pdf"
+    return inv_number, pdf_filename, pdf_bytes
 
 
-def upload_tds_files_to_drive(comp_cheque_bytes, cheque_filename, comp_cheque_mime, pdf_bytes, pdf_filename, payee_name, invoice_no):
+def upload_tds_files_to_drive(cheque_bytes, cheque_filename, cheque_mime, pdf_bytes, pdf_filename, payee_name):
+    """Uploads both Cheque Image and Generated Invoice PDF to Drive via Apps Script."""
     payload = {
         "action": "upload_tds_cheque_and_invoice",
         "payee": payee_name.strip(),
-        "invoiceNo": invoice_no.strip(),
         "chequeFileName": cheque_filename,
-        "chequeMimeType": comp_cheque_mime,
-        "chequeFileData": base64.b64encode(comp_cheque_bytes).decode("utf-8"),
+        "chequeMimeType": cheque_mime,
+        "chequeFileData": base64.b64encode(cheque_bytes).decode("utf-8"),
         "pdfFileName": pdf_filename,
         "pdfFileData": base64.b64encode(pdf_bytes).decode("utf-8")
     }
     try:
-        response = requests.post(WEB_APP_URL, json=payload, timeout=60)
-        if response.status_code != 200:
-            st.error(f"HTTP Error {response.status_code}: {response.text[:300]}")
-            return None, None
-        try:
+        response = requests.post(WEB_APP_URL, json=payload, timeout=45)
+        if response.status_code == 200:
             res_json = response.json()
-        except Exception:
-            st.error(
-                "Apps Script returned HTML instead of JSON. Ensure 'Who has access' is set to 'Anyone' "
-                "and WEB_APP_URL matches your latest deployment."
-            )
-            return None, None
-
-        if res_json.get("status") == "success":
-            return res_json.get("chequeLink", ""), res_json.get("pdfLink", "")
-        st.error(f"Apps Script Error: {res_json.get('message', 'Unknown error')}")
+            if res_json.get("status") == "success":
+                return res_json.get("chequeLink", ""), res_json.get("pdfLink", "")
+            st.error(f"Apps Script Error: {res_json.get('message', 'Unknown error')}")
+        else:
+            st.error(f"HTTP Error {response.status_code}: Could not reach Apps Script.")
     except Exception as e:
         st.error(f"Upload failed: {e}")
     return None, None
-
-
-def upload_signed_invoice_to_drive(file_bytes, file_name, mime_type, payee_name, invoice_no):
-    comp_bytes, comp_mime, new_ext = compress_file_for_upload(file_bytes, mime_type)
-    clean_base = file_name.rsplit(".", 1)[0]
-    final_name = f"{clean_base}{new_ext}"
-
-    payload = {
-        "action": "upload_tds_signed_invoice",
-        "payee": payee_name.strip(),
-        "invoiceNo": invoice_no.strip(),
-        "fileName": final_name,
-        "mimeType": comp_mime,
-        "fileData": base64.b64encode(comp_bytes).decode("utf-8")
-    }
-    try:
-        response = requests.post(WEB_APP_URL, json=payload, timeout=60)
-        if response.status_code != 200:
-            st.error(f"HTTP Error {response.status_code}: {response.text[:300]}")
-            return None
-        try:
-            res_json = response.json()
-        except Exception:
-            st.error(
-                "Apps Script returned HTML instead of JSON. Ensure 'Who has access' is set to 'Anyone' "
-                "and WEB_APP_URL matches your latest deployment."
-            )
-            return None
-
-        if res_json.get("status") == "success":
-            return res_json.get("signedLink", "")
-        st.error(f"Apps Script Error: {res_json.get('message', 'Unknown error')}")
-    except Exception as e:
-        st.error(f"Upload failed: {e}")
-    return None
 
 
 def load_data():
@@ -420,10 +367,7 @@ def load_data():
     df["TDS"] = pd.to_numeric(df["TDS"], errors="coerce").fillna(0)
     df["Net Amount"] = pd.to_numeric(df["Net Amount"], errors="coerce").fillna(0)
 
-    text_cols = [
-        "Financial Year", "Month", "Payee", "Category", "Remark",
-        "Cheque No", "Invoice No", "Cheque Image", "Invoice PDF", "Signed Paid Invoice"
-    ]
+    text_cols = ["Financial Year", "Month", "Payee", "Category", "Remark", "Cheque No", "Invoice No", "Cheque Image", "Invoice PDF"]
     for col in text_cols:
         df[col] = df[col].astype(str).str.strip()
 
@@ -432,38 +376,34 @@ def load_data():
 
 df = load_data()
 
-# ======================================================
-# Session State Initialization
-# ======================================================
-if "status_banner" not in st.session_state:
-    st.session_state.status_banner = None
+if "submit_success" not in st.session_state:
+    st.session_state.submit_success = False
+
 if "last_generated_pdf" not in st.session_state:
     st.session_state.last_generated_pdf = None
+
 if "form_key" not in st.session_state:
     st.session_state.form_key = 0
-if "active_cheque_row" not in st.session_state:
-    st.session_state.active_cheque_row = None
-if "active_signed_row" not in st.session_state:
-    st.session_state.active_signed_row = None
+
+if "pending_tds_entry" not in st.session_state:
+    st.session_state.pending_tds_entry = None
 
 
 st.title("GIRRAJ PACKAGING")
 st.subheader("Database and Dashboard")
 
-if st.session_state.status_banner:
-    st.success(st.session_state.status_banner)
-    st.session_state.status_banner = None
-
-if st.session_state.last_generated_pdf is not None:
-    pdf_info = st.session_state.last_generated_pdf
-    st.download_button(
-        label=f"⬇️ Download Generated Invoice ({pdf_info['filename']})",
-        data=pdf_info["bytes"],
-        file_name=pdf_info["filename"],
-        mime="application/pdf",
-        type="primary"
-    )
-    st.session_state.last_generated_pdf = None
+if st.session_state.submit_success:
+    st.success("✅ Record, Cheque Image & Landscape Invoice PDF generated and saved successfully!")
+    if st.session_state.last_generated_pdf is not None:
+        pdf_info = st.session_state.last_generated_pdf
+        st.download_button(
+            label=f"⬇️ Download Generated Invoice ({pdf_info['filename']})",
+            data=pdf_info["bytes"],
+            file_name=pdf_info["filename"],
+            mime="application/pdf",
+            type="primary"
+        )
+    st.session_state.submit_success = False
 
 
 payee_list = [
@@ -477,10 +417,10 @@ category_list = [
     "CARRIAGE"
 ]
 
-# ======================================================
-# STAGE 1: SIMPLE NEW PAYMENT ENTRY
-# ======================================================
-st.subheader("1️⃣ New Payment Entry (TDS)")
+# -----------------------------
+# New Payment Entry
+# -----------------------------
+st.subheader("New Payment Entry (TDS)")
 
 key_suffix = st.session_state.form_key
 
@@ -537,7 +477,11 @@ with col3:
 
 remark = st.text_area("Remark", key=f"remark_{key_suffix}")
 
+# -----------------------------
+# Submit Button -> Opens Cheque Upload + Auto PDF Modal
+# -----------------------------
 if st.button("Submit Payment", type="primary"):
+
     if payee == "":
         st.warning("Please select a payee.")
     elif cheque_no.strip() == "":
@@ -547,241 +491,127 @@ if st.button("Submit Payment", type="primary"):
     elif category == "":
         st.warning("Please select category.")
     else:
-        payee_upper = payee.strip().upper()
-        initials = get_initials(payee_upper)
-        fy_short = format_fy(financial_year)
-        seq_num = get_next_invoice_sequence(df, payee_upper)
-        inv_number = f"{initials}/{fy_short}/{seq_num}/{month.capitalize()}{payment_date.strftime('%Y')}"
-
-        sheet.append_row([
-            financial_year,
-            month,
-            payment_date.strftime("%d/%m/%Y"),
-            cheque_no.strip(),
-            float(bill_amount),
-            float(tds_amount),
-            float(net_amount),
-            payee,
-            category,
-            remark.strip(),
-            inv_number,
-            "",  # Cheque Image (Pending Stage 2)
-            "",  # Invoice PDF (Pending Stage 2)
-            ""   # Signed Paid Invoice (Pending Stage 3)
-        ])
-
-        st.session_state.status_banner = f"✅ Entry saved ({inv_number})! Moved to 'Cheque Image Entry' section below."
-        st.session_state.form_key += 1
+        st.session_state.pending_tds_entry = {
+            "financial_year": financial_year,
+            "month": month,
+            "payment_date": payment_date.strftime("%d/%m/%Y"),
+            "payment_date_obj": payment_date,
+            "cheque_no": cheque_no.strip(),
+            "bill_amount": float(bill_amount),
+            "tds_amount": float(tds_amount),
+            "net_amount": float(net_amount),
+            "payee": payee,
+            "category": category,
+            "remark": remark.strip()
+        }
         st.rerun()
 
-st.divider()
 
-# ======================================================
-# STAGE 2: CHEQUE IMAGE ENTRY QUEUE -> GENERATES INVOICE
-# ======================================================
-pending_cheque_df = df[
-    (df["Invoice No"].astype(str).str.strip() != "") &
-    (df["Cheque Image"].astype(str).str.strip() == "")
-].copy()
+# -----------------------------
+# Cheque Image Upload & Auto PDF Generation Modal
+# -----------------------------
+if st.session_state.pending_tds_entry is not None:
+    entry = st.session_state.pending_tds_entry
 
-st.subheader(f"2️⃣ Cheque Image Entry ({len(pending_cheque_df)} Pending)")
-
-if pending_cheque_df.empty:
-    st.info("No entries waiting for Cheque Image upload.")
-else:
-    for idx, row in pending_cheque_df.iloc[::-1].iterrows():
-        dt_str = row["Payment Date"].strftime("%d/%m/%Y") if pd.notna(row["Payment Date"]) else ""
-        with st.container(border=True):
-            c_info, c_btn = st.columns([4, 1.3])
-            with c_info:
-                st.markdown(
-                    f"**{row['Invoice No']}** — **{row['Payee']}** | "
-                    f"Cheque No: `{row['Cheque No']}` | Net: `₹{row['Net Amount']:,.2f}` | Date: `{dt_str}`"
-                )
-            with c_btn:
-                if st.button("📸 Cheque Image Entry", key=f"open_chq_{row['Invoice No']}_{idx}", type="primary", use_container_width=True):
-                    st.session_state.active_cheque_row = row.to_dict()
-                    st.session_state.active_signed_row = None
-                    st.rerun()
-
-# Dialog for Stage 2: Upload Cheque Image/PDF & Generate Invoice PDF
-if st.session_state.active_cheque_row is not None:
-    chq_row = st.session_state.active_cheque_row
-
-    @st.dialog("📸 Cheque Image Entry & Invoice Generation")
-    def cheque_entry_dialog():
+    @st.dialog("📸 Upload Cheque Image & Generate Invoice PDF")
+    def cheque_upload_dialog():
         st.info(
-            f"**Invoice No:** `{chq_row['Invoice No']}` | **Payee:** `{chq_row['Payee']}` | "
-            f"**Cheque No:** `{chq_row['Cheque No']}` | **Net:** `₹{chq_row['Net Amount']:,.2f}`"
+            f"**Payee:** `{entry['payee']}` | **Cheque No:** `{entry['cheque_no']}` | "
+            f"**Net Amount:** `₹{entry['net_amount']:,.2f}`"
         )
 
-        src_choice = st.radio(
-            "Select Source",
-            ["📁 Upload Cheque (Image or PDF)", "📷 Capture with Camera"],
+        upload_source = st.radio(
+            "Select Cheque Source",
+            ["📁 Upload Cheque Image", "📷 Capture with Camera"],
             horizontal=True
         )
 
-        uploaded_chq = None
-        if src_choice == "📷 Capture with Camera":
-            uploaded_chq = st.camera_input("Capture Cheque Photo")
+        cheque_file = None
+        if upload_source == "📷 Capture with Camera":
+            cheque_file = st.camera_input("Take a photo of the cheque")
         else:
-            uploaded_chq = st.file_uploader(
-                "Upload Cheque Image or PDF",
-                type=["png", "jpg", "jpeg", "pdf"]
+            cheque_file = st.file_uploader(
+                "Choose Cheque Image (PNG, JPG, JPEG)",
+                type=["png", "jpg", "jpeg"]
             )
 
-        b1, b2 = st.columns(2)
-        with b1:
-            if st.button("✅ Upload & Generate Invoice", type="primary", use_container_width=True):
-                if uploaded_chq is None:
-                    st.warning("Please upload or capture the cheque image/PDF first.")
+        btn_c1, btn_c2 = st.columns(2)
+        with btn_c1:
+            if st.button("✅ Upload, Generate PDF & Save", type="primary", use_container_width=True):
+                if cheque_file is None:
+                    st.warning("Please upload or capture the cheque image first.")
                 else:
-                    with st.spinner("Uploading Cheque, Generating Landscape PDF & Moving to Signed Invoice Entry..."):
-                        raw_bytes = uploaded_chq.getvalue()
-                        raw_mime = getattr(uploaded_chq, "type", "image/png") or "image/png"
+                    with st.spinner("Generating Landscape Invoice PDF & Uploading to Google Drive..."):
+                        cheque_bytes = cheque_file.getvalue()
+                        clean_chq = entry["cheque_no"].replace("/", "_")
+                        ext = (
+                            cheque_file.name.split(".")[-1]
+                            if hasattr(cheque_file, "name") and "." in cheque_file.name
+                            else "png"
+                        )
+                        cheque_filename = f"Cheque_{clean_chq}_{entry['payee'].replace(' ', '_')}.{ext}"
+                        cheque_mime = getattr(cheque_file, "type", "image/png") or "image/png"
 
-                        comp_bytes, comp_mime, chq_ext = compress_file_for_upload(raw_bytes, raw_mime)
-                        clean_chq = str(chq_row["Cheque No"]).replace("/", "_")
-                        chq_filename = f"Cheque_{clean_chq}_{chq_row['Payee'].replace(' ', '_')}{chq_ext}"
+                        # 1. Calculate next invoice sequence number for this payee
+                        seq_num = get_next_invoice_sequence(df, entry["payee"].strip().upper())
 
-                        pdf_filename, pdf_bytes = generate_tds_invoice_pdf_from_row(
-                            chq_row,
-                            comp_bytes,
-                            comp_mime
+                        # 2. Generate the Landscape A4 Invoice PDF with embedded cheque copy
+                        inv_number, pdf_filename, pdf_bytes = generate_tds_invoice_pdf(
+                            entry,
+                            cheque_bytes,
+                            cheque_mime,
+                            seq_num
                         )
 
+                        # 3. Upload both Cheque Image and Invoice PDF to Drive
                         cheque_link, pdf_link = upload_tds_files_to_drive(
-                            comp_bytes,
-                            chq_filename,
-                            comp_mime,
+                            cheque_bytes,
+                            cheque_filename,
+                            cheque_mime,
                             pdf_bytes,
                             pdf_filename,
-                            chq_row["Payee"],
-                            chq_row["Invoice No"]
+                            entry["payee"]
                         )
 
                         if cheque_link and pdf_link:
+                            sheet.append_row([
+                                entry["financial_year"],
+                                entry["month"],
+                                entry["payment_date"],
+                                entry["cheque_no"],
+                                entry["bill_amount"],
+                                entry["tds_amount"],
+                                entry["net_amount"],
+                                entry["payee"],
+                                entry["category"],
+                                entry["remark"],
+                                inv_number,
+                                cheque_link,
+                                pdf_link
+                            ])
+
                             st.session_state.last_generated_pdf = {
                                 "filename": pdf_filename,
                                 "bytes": pdf_bytes
                             }
-                            st.session_state.status_banner = (
-                                f"✅ Cheque uploaded & Invoice PDF generated for {chq_row['Invoice No']}! "
-                                "Moved to 'Signed Invoice Entry' section."
-                            )
-                            st.session_state.active_cheque_row = None
+                            st.session_state.pending_tds_entry = None
+                            st.session_state.submit_success = True
+                            st.session_state.form_key += 1
                             st.rerun()
 
-        with b2:
+        with btn_c2:
             if st.button("❌ Cancel", use_container_width=True):
-                st.session_state.active_cheque_row = None
+                st.session_state.pending_tds_entry = None
                 st.rerun()
 
-    cheque_entry_dialog()
+    cheque_upload_dialog()
 
 st.divider()
 
-# ======================================================
-# STAGE 3: SIGNED PAID INVOICE ENTRY QUEUE (VANISHES ON UPLOAD)
-# ======================================================
-pending_signed_df = df[
-    (df["Invoice No"].astype(str).str.strip() != "") &
-    (df["Invoice PDF"].astype(str).str.strip() != "") &
-    (df["Signed Paid Invoice"].astype(str).str.strip() == "")
-].copy()
 
-st.subheader(f"3️⃣ Signed Invoice Entry ({len(pending_signed_df)} Pending)")
-
-if pending_signed_df.empty:
-    st.info("No invoices waiting for Signed Paid Invoice upload.")
-else:
-    for idx, row in pending_signed_df.iloc[::-1].iterrows():
-        dt_str = row["Payment Date"].strftime("%d/%m/%Y") if pd.notna(row["Payment Date"]) else ""
-        with st.container(border=True):
-            c_info, c_pdf, c_btn = st.columns([3.5, 1, 1.3])
-            with c_info:
-                st.markdown(
-                    f"**{row['Invoice No']}** — **{row['Payee']}** | "
-                    f"Cheque No: `{row['Cheque No']}` | Net: `₹{row['Net Amount']:,.2f}` | Date: `{dt_str}`"
-                )
-            with c_pdf:
-                st.link_button("📄 Print PDF", row["Invoice PDF"], use_container_width=True)
-            with c_btn:
-                if st.button("✍️ Sign Invoice Entry", key=f"open_sign_{row['Invoice No']}_{idx}", type="primary", use_container_width=True):
-                    st.session_state.active_signed_row = row.to_dict()
-                    st.session_state.active_cheque_row = None
-                    st.rerun()
-
-# Dialog for Stage 3: Upload Signed Paid Invoice Image/PDF -> Vanishes from List
-if st.session_state.active_signed_row is not None:
-    sign_row = st.session_state.active_signed_row
-
-    @st.dialog("✍️ Sign Invoice Entry (Upload Signed Copy)")
-    def sign_invoice_dialog():
-        st.info(
-            f"**Invoice No:** `{sign_row['Invoice No']}` | **Payee:** `{sign_row['Payee']}` | "
-            f"**Cheque No:** `{sign_row['Cheque No']}` | **Net:** `₹{sign_row['Net Amount']:,.2f}`"
-        )
-
-        src_choice = st.radio(
-            "Select Source",
-            ["📁 Upload Signed Scan (Image or PDF)", "📷 Capture with Camera"],
-            horizontal=True
-        )
-
-        uploaded_sign = None
-        if src_choice == "📷 Capture with Camera":
-            uploaded_sign = st.camera_input("Capture Signed Paid Invoice")
-        else:
-            uploaded_sign = st.file_uploader(
-                "Upload Signed Paid Invoice (PNG, JPG, JPEG, PDF)",
-                type=["png", "jpg", "jpeg", "pdf"]
-            )
-
-        b1, b2 = st.columns(2)
-        with b1:
-            if st.button("✅ Upload Signed Copy", type="primary", use_container_width=True):
-                if uploaded_sign is None:
-                    st.warning("Please upload or capture the signed invoice image/PDF first.")
-                else:
-                    with st.spinner("Uploading Signed Paid Invoice & Completing Record..."):
-                        file_bytes = uploaded_sign.getvalue()
-                        clean_inv = str(sign_row["Invoice No"]).replace("/", "_")
-                        ext = (
-                            uploaded_sign.name.split(".")[-1]
-                            if hasattr(uploaded_sign, "name") and "." in uploaded_sign.name
-                            else "png"
-                        )
-                        signed_filename = f"Signed_{clean_inv}_{sign_row['Payee'].replace(' ', '_')}.{ext}"
-                        mime_type = getattr(uploaded_sign, "type", "application/pdf") or "application/pdf"
-
-                        signed_link = upload_signed_invoice_to_drive(
-                            file_bytes,
-                            signed_filename,
-                            mime_type,
-                            sign_row["Payee"],
-                            sign_row["Invoice No"]
-                        )
-
-                        if signed_link:
-                            st.session_state.status_banner = (
-                                f"✅ Signed Paid Invoice uploaded for {sign_row['Invoice No']} and removed from pending list!"
-                            )
-                            st.session_state.active_signed_row = None
-                            st.rerun()
-
-        with b2:
-            if st.button("❌ Cancel", use_container_width=True):
-                st.session_state.active_signed_row = None
-                st.rerun()
-
-    sign_invoice_dialog()
-
-st.divider()
-
-# ======================================================
-# 4. FILTER & DASHBOARD SUMMARY
-# ======================================================
+# -----------------------------
+# Filter Section
+# -----------------------------
 st.subheader("Filter Payments")
 
 available_years = ["All"] + sorted(
@@ -830,6 +660,9 @@ if selected_category != "All":
     filtered_df = filtered_df[filtered_df["Category"] == selected_category]
 
 
+# -----------------------------
+# Summary
+# -----------------------------
 st.subheader("Summary")
 
 total_bill_amount = filtered_df["Bill Amount"].sum()
@@ -862,6 +695,7 @@ if not filtered_df.empty:
         .sum()
         .sort_values("Net Amount", ascending=False)
     )
+
     st.dataframe(payee_summary, use_container_width=True)
 else:
     st.info("No data found for selected filter.")
@@ -877,6 +711,7 @@ if not filtered_df.empty:
         .sum()
         .sort_values("Net Amount", ascending=False)
     )
+
     st.dataframe(category_summary, use_container_width=True)
 
 
@@ -897,10 +732,6 @@ st.dataframe(
         "Invoice PDF": st.column_config.LinkColumn(
             "Invoice PDF",
             display_text="📄 View Invoice PDF"
-        ),
-        "Signed Paid Invoice": st.column_config.LinkColumn(
-            "Signed Paid Invoice",
-            display_text="✍️ View Signed Invoice"
         )
     },
     use_container_width=True
