@@ -1,0 +1,8 @@
+streamlit
+pandas
+requests
+gspread
+google-auth
+openpyxl
+num2words
+weasyprint
