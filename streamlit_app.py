@@ -14,7 +14,9 @@ SCOPES = [
     "https://www.googleapis.com/auth/drive"
 ]
 
+# Paste the Web App URL generated from Step 2 above
 WEB_APP_URL = "https://script.google.com/macros/s/AKfycbzLt-UvqQ6h3ObO_OkXzob92lWfZ4VnkjN5zhcbl6zxGKCgzy_8i8HI23gCGz_IXadZjA/exec"
+
 SPREADSHEET_ID = "1PCJ3BWAj6Wz1N-55XpuWltvfvYd7KD1q194D3N7MzIg"
 WORKSHEET_NAME = "Tds_file"
 
@@ -29,7 +31,7 @@ COLUMNS = [
     "Payee",
     "Category",
     "Remark",
-    "Cheque Image"
+    "Cheque Copy Link"
 ]
 
 
@@ -54,13 +56,17 @@ def get_financial_year(payment_date):
 
 
 def upload_cheque_to_drive(file_bytes, file_name, mime_type, payee_name):
-    encoded_file = base64.b64encode(file_bytes).decode("utf-8")
+    """Uploads the cheque image to Google Drive via Apps Script and returns the shareable link."""
+    if not WEB_APP_URL or WEB_APP_URL == "PASTE_YOUR_TDS_WEB_APP_URL_HERE":
+        st.error("⚠️ Please paste your deployed Apps Script Web App URL into `WEB_APP_URL` first.")
+        return None
+
     payload = {
         "action": "upload_tds_cheque",
         "payee": payee_name.strip(),
         "fileName": file_name,
         "mimeType": mime_type,
-        "fileData": encoded_file
+        "fileData": base64.b64encode(file_bytes).decode("utf-8"),
     }
     try:
         response = requests.post(WEB_APP_URL, json=payload, timeout=30)
@@ -72,7 +78,7 @@ def upload_cheque_to_drive(file_bytes, file_name, mime_type, payee_name):
         else:
             st.error(f"HTTP Error {response.status_code}: Could not reach Apps Script.")
     except Exception as e:
-        st.error(f"Upload failed: {e}")
+        st.error(f"Failed to upload cheque image: {e}")
     return None
 
 
@@ -101,7 +107,7 @@ def load_data():
     df["TDS"] = pd.to_numeric(df["TDS"], errors="coerce").fillna(0)
     df["Net Amount"] = pd.to_numeric(df["Net Amount"], errors="coerce").fillna(0)
 
-    text_cols = ["Financial Year", "Month", "Payee", "Category", "Remark", "Cheque No", "Cheque Image"]
+    text_cols = ["Financial Year", "Month", "Payee", "Category", "Remark", "Cheque No", "Cheque Copy Link"]
     for col in text_cols:
         df[col] = df[col].astype(str).str.strip()
 
@@ -116,15 +122,12 @@ if "submit_success" not in st.session_state:
 if "form_key" not in st.session_state:
     st.session_state.form_key = 0
 
-if "pending_tds_entry" not in st.session_state:
-    st.session_state.pending_tds_entry = None
-
 
 st.title("GIRRAJ PACKAGING")
 st.subheader("Database and Dashboard")
 
 if st.session_state.submit_success:
-    st.success("✅ Record & Cheque Image submitted successfully")
+    st.success("✅ Record & Cheque Image submitted successfully!")
     st.session_state.submit_success = False
 
 
@@ -241,116 +244,86 @@ remark = st.text_area(
 )
 
 # -----------------------------
-# Submit Button -> Opens Cheque Upload Modal
+# Cheque Image Upload / Capture
+# -----------------------------
+with st.container(border=True):
+    st.markdown("**Attach Cheque Image ***")
+    cheque_src = st.radio(
+        "Select Image Source",
+        ["📁 Upload Cheque Image", "📷 Capture Cheque Photo"],
+        horizontal=True,
+        key=f"cheque_src_{key_suffix}"
+    )
+
+    if cheque_src == "📷 Capture Cheque Photo":
+        cheque_file = st.camera_input(
+            "Take Photo of Cheque",
+            key=f"cheque_cam_{key_suffix}"
+        )
+    else:
+        cheque_file = st.file_uploader(
+            "Upload Cheque Copy (PNG, JPG, JPEG, PDF)",
+            type=["png", "jpg", "jpeg", "pdf"],
+            key=f"cheque_upl_{key_suffix}"
+        )
+
+    if cheque_file is not None and getattr(cheque_file, "type", "").startswith("image/"):
+        st.image(cheque_file, caption="Cheque Preview", width=320)
+
+# -----------------------------
+# Submit Button
 # -----------------------------
 if st.button("Submit Payment", type="primary"):
 
     if payee == "":
-        st.warning("Please select a payee.")
+        st.warning("⚠️ Please select a payee.")
 
     elif cheque_no.strip() == "":
-        st.warning("Please enter cheque number.")
+        st.warning("⚠️ Please enter cheque number.")
 
     elif bill_amount <= 0:
-        st.warning("Please enter bill amount greater than 0.")
+        st.warning("⚠️ Please enter bill amount greater than 0.")
 
     elif category == "":
-        st.warning("Please select category.")
+        st.warning("⚠️ Please select category.")
+
+    elif cheque_file is None:
+        st.warning("⚠️ Please upload or capture the cheque image before submitting.")
 
     else:
-        st.session_state.pending_tds_entry = {
-            "financial_year": financial_year,
-            "month": month,
-            "payment_date": payment_date.strftime("%d/%m/%Y"),
-            "cheque_no": cheque_no.strip(),
-            "bill_amount": float(bill_amount),
-            "tds_amount": float(tds_amount),
-            "net_amount": float(net_amount),
-            "payee": payee,
-            "category": category,
-            "remark": remark.strip()
-        }
-        st.rerun()
+        with st.spinner("Uploading cheque image to Google Drive & saving record..."):
+            file_bytes = cheque_file.getvalue()
+            raw_name = getattr(cheque_file, "name", "cheque.png")
+            ext = raw_name.split(".")[-1] if "." in raw_name else "png"
+            mime_type = getattr(cheque_file, "type", "image/png") or "image/png"
+            clean_cheque_no = cheque_no.strip().replace("/", "_")
+            upload_filename = f"Cheque_{clean_cheque_no}_{payment_date.strftime('%d-%m-%Y')}.{ext}"
 
-
-# -----------------------------
-# Cheque Image Upload Modal Dialog
-# -----------------------------
-if st.session_state.pending_tds_entry is not None:
-    entry = st.session_state.pending_tds_entry
-
-    @st.dialog("📸 Upload Cheque Image")
-    def cheque_upload_dialog():
-        st.info(
-            f"**Payee:** `{entry['payee']}` | **Cheque No:** `{entry['cheque_no']}` | "
-            f"**Net Amount:** `₹{entry['net_amount']:,.2f}`"
-        )
-
-        upload_source = st.radio(
-            "Select Image Source",
-            ["📁 Upload Cheque Image / PDF", "📷 Capture with Camera"],
-            horizontal=True
-        )
-
-        cheque_file = None
-        if upload_source == "📷 Capture with Camera":
-            cheque_file = st.camera_input("Take a photo of the cheque")
-        else:
-            cheque_file = st.file_uploader(
-                "Choose Cheque Image or PDF",
-                type=["png", "jpg", "jpeg", "pdf"]
+            cheque_drive_link = upload_cheque_to_drive(
+                file_bytes,
+                upload_filename,
+                mime_type,
+                payee
             )
 
-        btn_c1, btn_c2 = st.columns(2)
-        with btn_c1:
-            if st.button("✅ Upload & Save Entry", type="primary", use_container_width=True):
-                if cheque_file is None:
-                    st.warning("Please upload or capture the cheque image first.")
-                else:
-                    with st.spinner("Uploading Cheque Image & Saving Record..."):
-                        file_bytes = cheque_file.getvalue()
-                        clean_chq = entry["cheque_no"].replace("/", "_")
-                        ext = (
-                            cheque_file.name.split(".")[-1]
-                            if hasattr(cheque_file, "name") and "." in cheque_file.name
-                            else "png"
-                        )
-                        file_name = f"Cheque_{clean_chq}_{entry['payee'].replace(' ', '_')}.{ext}"
-                        mime_type = getattr(cheque_file, "type", "image/png") or "image/png"
+            if cheque_drive_link:
+                sheet.append_row([
+                    financial_year,
+                    month,
+                    payment_date.strftime("%d/%m/%Y"),
+                    cheque_no.strip(),
+                    float(bill_amount),
+                    float(tds_amount),
+                    float(net_amount),
+                    payee,
+                    category,
+                    remark.strip(),
+                    cheque_drive_link
+                ])
 
-                        cheque_link = upload_cheque_to_drive(
-                            file_bytes,
-                            file_name,
-                            mime_type,
-                            entry["payee"]
-                        )
-
-                        if cheque_link:
-                            sheet.append_row([
-                                entry["financial_year"],
-                                entry["month"],
-                                entry["payment_date"],
-                                entry["cheque_no"],
-                                entry["bill_amount"],
-                                entry["tds_amount"],
-                                entry["net_amount"],
-                                entry["payee"],
-                                entry["category"],
-                                entry["remark"],
-                                cheque_link
-                            ])
-
-                            st.session_state.pending_tds_entry = None
-                            st.session_state.submit_success = True
-                            st.session_state.form_key += 1
-                            st.rerun()
-
-        with btn_c2:
-            if st.button("❌ Cancel", use_container_width=True):
-                st.session_state.pending_tds_entry = None
+                st.session_state.submit_success = True
+                st.session_state.form_key += 1
                 st.rerun()
-
-    cheque_upload_dialog()
 
 st.divider()
 
@@ -471,8 +444,8 @@ if not display_df.empty:
 st.dataframe(
     display_df,
     column_config={
-        "Cheque Image": st.column_config.LinkColumn(
-            "Cheque Image",
+        "Cheque Copy Link": st.column_config.LinkColumn(
+            "Cheque Copy Link",
             display_text="📄 View Cheque"
         )
     },
